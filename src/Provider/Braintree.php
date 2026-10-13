@@ -16,6 +16,13 @@ use Symfony\Component\HttpFoundation\ParameterBag;
 use Pantono\Payments\Exception\RefundFailedException;
 use Braintree\Transaction;
 use Braintree\Exception\NotFound;
+use Pantono\Logger\Logger;
+use Pantono\Payments\Provider\Braintree\RequestLogger;
+use Pantono\Payments\Exception\UnableToChargeMandate;
+use Pantono\Payments\Exception\GenericMandateException;
+use Pantono\Payments\Exception\InvalidCallbackData;
+use Pantono\Payments\Exception\InvalidMandateCustomerData;
+use Pantono\Payments\Exception\InvalidPaymentGatewayConfiguration;
 
 class Braintree extends AbstractProvider
 {
@@ -23,11 +30,13 @@ class Braintree extends AbstractProvider
     private Session $session;
     private Customers $customers;
     private ?Gateway $gateway = null;
+    private RequestLogger $requestLogger;
 
-    public function __construct(Session $session, Customers $customers)
+    public function __construct(Session $session, Customers $customers, Logger $logger)
     {
         $this->session = $session;
         $this->customers = $customers;
+        $this->requestLogger = new RequestLogger($logger->createDatabaseLogger('braintree'));
     }
 
     public function supportsRecurring(): bool
@@ -40,7 +49,8 @@ class Braintree extends AbstractProvider
         if (!$payment->getProviderId()) {
             return;
         }
-        $transaction = $this->createClient()->transaction()->find($payment->getProviderId());
+        $transaction = $this->requestLogger->request('transaction.find', ['transactionId' => $payment->getProviderId()],
+            fn() => $this->createClient()->transaction()->find($payment->getProviderId()));
         if ($transaction instanceof Transaction) {
             $this->updatePaymentSuccess($payment, $transaction);
         }
@@ -48,19 +58,19 @@ class Braintree extends AbstractProvider
 
     public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description): Payment
     {
-        if (!$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
-            throw new \RuntimeException('Mandate is not available to charge');
-        }
-        if ($mandate->getPaymentGateway() === null) {
-            throw new \RuntimeException('Mandate is not available to charge');
-        }
         $status = $this->payments->getPaymentStatusById(Payments::STATUS_PENDING);
         if ($status === null) {
             throw new \RuntimeException('Payment status not set');
         }
+        if (!$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
+            throw new UnableToChargeMandate('Mandate is not available to charge');
+        }
+        if ($mandate->getPaymentGateway() === null) {
+            throw new UnableToChargeMandate('Mandate is not available to charge');
+        }
         $customerId = $mandate->getCustomer()?->getExternalIdByType('braintree')?->getIdentifier();
         if (!$customerId) {
-            throw new \RuntimeException('Customer cannot be created on braintree');
+            throw new GenericMandateException('Customer cannot be created on braintree');
         }
         $saleParams = [
             'amount' => $amountInPence / 100,
@@ -72,7 +82,8 @@ class Braintree extends AbstractProvider
         if ($this->getGateway()->getSetting('merchantAccountId')) {
             $saleParams['merchantAccountId'] = $this->getGateway()->getSetting('merchantAccountId');
         }
-        $result = $this->createClient()->transaction()->sale($saleParams);
+        $result = $this->requestLogger->request('transaction.sale', $saleParams,
+            fn() => $this->createClient()->transaction()->sale($saleParams));
         $payment = new Payment();
         $payment->setMandate($mandate);
         $payment->setDateCreated(new \DateTimeImmutable());
@@ -121,7 +132,8 @@ class Braintree extends AbstractProvider
             $params['customerId'] = $payment->getDataField('customer_id');
         }
         $payment->setRequestData($params);
-        $token = $this->createClient()->clientToken()->generate($params);
+        $token = $this->requestLogger->request('clientToken.generate', $params,
+            fn() => $this->createClient()->clientToken()->generate($params));
         $payment->setDataValue('client_token', $token);
         $this->session->set('payment_id', $payment->getId());
         $this->payments->savePayment($payment);
@@ -133,11 +145,11 @@ class Braintree extends AbstractProvider
         $paymentMethodNonce = $data['payment_method_nonce'] ?? null;
         $paymentDeviceData = $data['payment_device_data'] ?? null;
         if (!$paymentId || !$paymentMethodNonce) {
-            throw new \RuntimeException('Payment information not set');
+            throw new InvalidCallbackData('Payment information not set');
         }
         $payment = $this->payments->getPaymentById($paymentId);
         if (!$payment) {
-            throw new \RuntimeException('Payment not found');
+            throw new InvalidCallbackData('Payment not found');
         }
         $saleParams = [
             'amount' => $payment->getAmount() / 100,
@@ -150,7 +162,8 @@ class Braintree extends AbstractProvider
         if ($this->getGateway()->getSetting('merchantAccountId')) {
             $saleParams['merchantAccountId'] = $this->getGateway()->getSetting('merchantAccountId');
         }
-        $result = $this->createClient()->transaction()->sale($saleParams);
+        $result = $this->requestLogger->request('transaction.sale', $saleParams,
+            fn() => $this->createClient()->transaction()->sale($saleParams));
         if ($result instanceof Successful) {
             $this->updatePaymentSuccess($payment, $result->transaction);
         } else {
@@ -163,7 +176,7 @@ class Braintree extends AbstractProvider
     {
         $customer = $mandate->getCustomer();
         if (!$customer) {
-            throw new \RuntimeException('Customer not available on mandate record');
+            throw new InvalidMandateCustomerData('Customer not available on mandate record');
         }
         $braintreeId = $customer->getExternalIdByType('braintree');
         if (!$braintreeId) {
@@ -172,16 +185,18 @@ class Braintree extends AbstractProvider
             if (!$current) {
                 $details = $customer->getDetails();
                 if (!$details) {
-                    throw new \RuntimeException('Customer details not set');
+                    throw new InvalidMandateCustomerData('Customer details not set');
                 }
-                $result = $this->createClient()->customer()->create([
+                $params = [
                     'firstName' => $details->getForename(),
                     'lastName' => $details->getSurname(),
                     'email' => $details->getEmail(),
                     'phone' => $details->getMobileNumber()
-                ]);
+                ];
+                $result = $this->requestLogger->request('customer.create', $params,
+                    fn() => $this->createClient()->customer()->create($params));
                 if (!$result->success) {
-                    throw new \RuntimeException('Unable to create customer record');
+                    throw new InvalidMandateCustomerData('Unable to create customer record');
                 }
                 $current = $result->customer->id;
             }
@@ -193,7 +208,8 @@ class Braintree extends AbstractProvider
         if ($braintreeId && $braintreeId->getIdentifier()) {
             $params['customerId'] = $braintreeId->getIdentifier();
         }
-        $token = $this->createClient()->clientToken()->generate($params);
+        $token = $this->requestLogger->request('clientToken.generate', $params,
+            fn() => $this->createClient()->clientToken()->generate($params));
         $mandate->setDataValue('token', $token);
         $this->payments->saveMandate($mandate);
     }
@@ -205,16 +221,18 @@ class Braintree extends AbstractProvider
 
         $braintreeId = $mandate->getCustomer()?->getExternalIdByType('braintree')?->getIdentifier();
         if (!$braintreeId) {
-            throw new \RuntimeException('Customer cannot be created on braintree');
+            throw new InvalidMandateCustomerData('Customer cannot be created on braintree');
         }
-        $result = $this->createClient()->paymentMethod()->create([
+        $params = [
             'customerId' => $braintreeId,
             'paymentMethodNonce' => $nonce,
             'deviceData' => $deviceData,
             'options' => [
                 'makeDefault' => true
             ]
-        ]);
+        ];
+        $result = $this->requestLogger->request('paymentMethod.create', $params,
+            fn() => $this->createClient()->paymentMethod()->create($params));
         if ($result instanceof Error) {
             $mandate->setDataValue('setup_error', $result->message);
             $status = $this->payments->getMandateStatusById(Payments::MANDATE_STATUS_ERROR);
@@ -253,7 +271,8 @@ class Braintree extends AbstractProvider
     {
         $parent = $payment->getParentPayment();
         if ($parent && $parent->getProviderId()) {
-            $current = $this->createClient()->transaction()->find($parent->getProviderId());
+            $current = $this->requestLogger->request('transaction.find', ['transactionId' => $parent->getProviderId()],
+                fn() => $this->createClient()->transaction()->find($parent->getProviderId()));
             if ($current instanceof NotFound) {
                 throw new RefundFailedException('Parent transaction does not exist');
             }
@@ -263,14 +282,13 @@ class Braintree extends AbstractProvider
                 throw new RefundFailedException('Transaction cannot be refunded until it has been settled');
             }
             if ($amountInPence !== 0) {
-                $result = $this->createClient()->transaction()->refund(
-                    $parent->getProviderId(),
-                    number_format($amountInPence / 100, 2, '.', '')
-                );
+                $amount = number_format($amountInPence / 100, 2, '.', '');
+                $result = $this->requestLogger->request('transaction.refund', [
+                    'transactionId' => $parent->getProviderId(), 'amount' => $amount,
+                ], fn() => $this->createClient()->transaction()->refund($parent->getProviderId(), $amount));
             } else {
-                $result = $this->createClient()->transaction()->refund(
-                    $parent->getProviderId()
-                );
+                $result = $this->requestLogger->request('transaction.refund', ['transactionId' => $parent->getProviderId()],
+                    fn() => $this->createClient()->transaction()->refund($parent->getProviderId()));
             }
             if ($result instanceof Successful) {
                 $this->updatePaymentSuccess($payment, $result->transaction);
@@ -279,14 +297,11 @@ class Braintree extends AbstractProvider
                 if ($failedStatus) {
                     $payment->setStatus($failedStatus);
                 }
+                $message = 'Unknown Error';
+                //@phpstan-ignore-next-line
                 if ($result instanceof Error) {
                     $resultArray = $result->toArray();
                     $message = $resultArray['message'];
-                } else {
-                    $message = 'Payment does not exist';
-                }
-                if (!$message) {
-                    $message = 'Unknown Error';
                 }
                 $payment->setResponseData(['error' => $message]);
                 $this->payments->savePayment($payment);
@@ -325,11 +340,13 @@ class Braintree extends AbstractProvider
 
     private function findCustomerRecord(string $email): ?string
     {
-        $customers = $this->createClient()->customer()->search([
-            CustomerSearch::email()->is($email)
-        ]);
-        if ($customers->firstItem()) {
-            return $customers->firstItem()->id;
+        // firstItem() fetches the result lazily, so include it in the logged operation.
+        $customer = $this->requestLogger->request('customer.search', ['email' => $email],
+            fn() => $this->createClient()->customer()->search([
+                CustomerSearch::email()->is($email)
+            ])->firstItem());
+        if ($customer) {
+            return $customer->id;
         }
         return null;
     }
@@ -337,6 +354,13 @@ class Braintree extends AbstractProvider
     public function createClient(): Gateway
     {
         if (!$this->gateway) {
+            if (!$this->getGateway()->getSetting('environment') ||
+                !$this->getGateway()->getSetting('merchantId') ||
+                !$this->getGateway()->getSetting('publicKey') ||
+                !$this->getGateway()->getSetting('privateKey')
+            ) {
+                throw new InvalidPaymentGatewayConfiguration('Braintree API key not set');
+            }
             $this->gateway = new Gateway([
                 'environment' => $this->getGateway()->getSetting('environment'),
                 'merchantId' => $this->getGateway()->getSetting('merchantId'),

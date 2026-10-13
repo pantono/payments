@@ -21,6 +21,10 @@ use Pantono\Logger\Logger;
 use Stripe\ApiRequestor;
 use Pantono\Payments\Provider\Stripe\LoggedStripeClient;
 use Pantono\Payments\Exception\InvalidMandateException;
+use Pantono\Payments\Exception\InvalidMandateCustomerData;
+use Pantono\Payments\Exception\UnableToChargeMandate;
+use Pantono\Payments\Exception\RefundFailedException;
+use Pantono\Payments\Exception\InvalidPaymentGatewayConfiguration;
 
 class Stripe extends AbstractProvider
 {
@@ -166,7 +170,7 @@ class Stripe extends AbstractProvider
             $stripeId = $customer->getExternalIdByType('stripe');
         }
         if (!$stripeId) {
-            throw new \RuntimeException('Customer cannot be created on stripe');
+            throw new InvalidMandateCustomerData('Customer cannot be created on stripe');
         }
 
         $setupIntent = $this->getClient()->setupIntents->create([
@@ -186,16 +190,16 @@ class Stripe extends AbstractProvider
 
     public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description = 'Recurring charge'): Payment
     {
-        if (!$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
-            throw new \RuntimeException('Mandate is not available to charge');
-        }
         $status = $this->payments->getPaymentStatusById(Payments::STATUS_PENDING);
         if ($status === null) {
             throw new \RuntimeException('Payment status not set');
         }
+        if (!$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
+            throw new UnableToChargeMandate('Mandate is not available to charge');
+        }
         $customerId = $mandate->getCustomer()?->getExternalIdByType('stripe')?->getIdentifier();
         if (!$customerId) {
-            throw new \RuntimeException('Stripe customer id not found');
+            throw new UnableToChargeMandate('Stripe customer id not found');
         }
         if (!$mandate->getReference()) {
             throw new InvalidMandateException('Invalid mandate reference');
@@ -293,7 +297,7 @@ class Stripe extends AbstractProvider
     public function performRefund(Payment $payment, int $amountInPence): void
     {
         if (!$payment->getProviderId()) {
-            throw new \RuntimeException('Payment provider id not found');
+            throw new RefundFailedException('Payment provider id not found');
         }
         $output = $this->getClient()->refunds->create([
             'payment_intent' => $payment->getProviderId(),
@@ -330,7 +334,7 @@ class Stripe extends AbstractProvider
                 }
             }
             if (!isset($params['api_key'])) {
-                throw new \RuntimeException('Stripe API key not set');
+                throw new InvalidPaymentGatewayConfiguration('Stripe API key not set');
             }
             $this->client = new StripeClient($params);
         }
