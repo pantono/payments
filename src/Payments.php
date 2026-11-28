@@ -27,6 +27,8 @@ use Pantono\Customers\Model\Customer;
 use Pantono\Payments\Filter\PaymentFilter;
 use Pantono\Utilities\StringUtilities;
 use Pantono\Payments\Filter\PaymentMandateFilter;
+use Pantono\Payments\Exception\RefundNotAllowedException;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 
 class Payments
 {
@@ -181,6 +183,40 @@ class Payments
         $this->dispatcher->dispatch($event);
     }
 
+    public function setDefaultMandate(PaymentMandate $mandate): void
+    {
+        $customerId = $mandate->getCustomer()?->getId();
+        if ($mandate->getId() === null || $customerId === null || $mandate->getDeletedAt() !== null) {
+            throw new \InvalidArgumentException('A saved, non-deleted mandate with a customer is required');
+        }
+        $stored = $this->getMandateById($mandate->getId());
+        if ($stored === null || $stored->getDeletedAt() !== null || $stored->getCustomer()?->getId() !== $customerId) {
+            throw new \InvalidArgumentException('Mandate does not belong to this customer');
+        }
+        $this->repository->setDefaultMandate($customerId, $mandate->getId());
+        $mandate->setIsDefault(true);
+    }
+
+    public function getDefaultMandateForCustomer(int $customerId): ?PaymentMandate
+    {
+        return $this->hydrator->hydrate(PaymentMandate::class, $this->repository->getDefaultMandateForCustomer($customerId));
+    }
+
+    public function deleteMandate(PaymentMandate $mandate): void
+    {
+        if ($mandate->getDeletedAt() !== null) {
+            return;
+        }
+        $gateway = $mandate->getPaymentGateway();
+        if ($mandate->getId() === null || $gateway === null) {
+            throw new \InvalidArgumentException('A saved mandate with a gateway is required');
+        }
+        $this->getProviderController($gateway)->detachMandate($mandate);
+        $mandate->setIsDefault(false);
+        $mandate->setDeletedAt(new \DateTimeImmutable());
+        $this->saveMandate($mandate);
+    }
+
     public function saveGateway(PaymentGateway $gateway): void
     {
         $previous = $gateway->getId() ? $this->getPaymentGatewayById($gateway->getId()) : null;
@@ -233,7 +269,18 @@ class Payments
         $webhook->setGateway($paymentGateway);
         $webhook->setProcessed(false);
         $webhook->setRequest($request);
-        $this->saveWebhook($webhook);
+        $eventId = $this->getProviderController($paymentGateway)->getVerifiedWebhookEventId($webhook);
+        $webhook->setEventId($eventId);
+        try {
+            $this->saveWebhook($webhook);
+        } catch (UniqueConstraintViolationException $e) {
+            $gatewayId = $paymentGateway->getId();
+            $existing = $gatewayId !== null && $eventId !== null ? $this->repository->getWebhookByEventId($gatewayId, $eventId) : null;
+            if ($existing === null) {
+                throw $e;
+            }
+            return $this->hydrator->hydrate(PaymentWebhook::class, $existing);
+        }
         $event = new PaymentWebhookEvent();
         $event->setWebhook($webhook);
         $this->dispatcher->dispatch($event);
@@ -241,9 +288,21 @@ class Payments
         return $webhook;
     }
 
+    public function getRefundableAmountPence(Payment $payment): int
+    {
+        $refunded = $payment->getId() === null ? 0 : $this->repository->getRefundedAmountPence($payment->getId());
+        return max(0, $payment->getAmount() - $refunded);
+    }
+
     public function refundPayment(Payment $payment, int $amountInPence, bool $processWithGateway = true): Payment
     {
+        if ($amountInPence === PHP_INT_MIN) {
+            throw new RefundNotAllowedException('Refund amount exceeds the refundable amount');
+        }
         $amountInPence = abs($amountInPence);
+        if (!$payment->getStatus()->isCompleted() || $amountInPence === 0 || $amountInPence > $this->getRefundableAmountPence($payment)) {
+            throw new RefundNotAllowedException('Payment cannot be refunded for the requested amount');
+        }
         $refund = new Payment();
         $refund->setDateCreated(new \DateTimeImmutable());
         $refund->setDateUpdated(new \DateTimeImmutable());
@@ -256,8 +315,9 @@ class Payments
             $refund->setStatus($pendingStatus);
         }
         $refund->setParentPayment($payment);
-        $this->savePayment($payment);
+        $this->savePayment($refund);
         if ($processWithGateway) {
+            $refund->setProviderId($payment->getProviderId());
             $this->getProviderController($payment->getGateway())->performRefund($refund, $amountInPence);
         }
         return $refund;

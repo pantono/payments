@@ -22,9 +22,12 @@ use Stripe\ApiRequestor;
 use Pantono\Payments\Provider\Stripe\LoggedStripeClient;
 use Pantono\Payments\Exception\InvalidMandateException;
 use Pantono\Payments\Exception\InvalidMandateCustomerData;
-use Pantono\Payments\Exception\UnableToChargeMandate;
 use Pantono\Payments\Exception\RefundFailedException;
 use Pantono\Payments\Exception\InvalidPaymentGatewayConfiguration;
+use Pantono\Payments\Exception\ChargeFailedException;
+use Stripe\Exception\CardException;
+use Stripe\Exception\InvalidRequestException;
+use Pantono\Payments\Exception\ChargeFailureReason;
 
 class Stripe extends AbstractProvider
 {
@@ -194,33 +197,44 @@ class Stripe extends AbstractProvider
         if ($status === null) {
             throw new \RuntimeException('Payment status not set');
         }
-        if (!$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
-            throw new UnableToChargeMandate('Mandate is not available to charge');
+        if ($mandate->getDeletedAt() !== null || !$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
+            throw new ChargeFailedException('Mandate is not available to charge', ChargeFailureReason::INVALID_MANDATE);
         }
         $customerId = $mandate->getCustomer()?->getExternalIdByType('stripe')?->getIdentifier();
         if (!$customerId) {
-            throw new UnableToChargeMandate('Stripe customer id not found');
+            throw new ChargeFailedException('Stripe customer id not found', ChargeFailureReason::INVALID_MANDATE);
         }
         if (!$mandate->getReference()) {
-            throw new InvalidMandateException('Invalid mandate reference');
+            throw new ChargeFailedException('Invalid mandate reference', ChargeFailureReason::INVALID_MANDATE);
         }
         try {
             $this->getClient()->paymentMethods->retrieve($mandate->getReference());
+        } catch (InvalidRequestException $e) {
+            $reason = $e->getStripeCode() === 'resource_missing' ? ChargeFailureReason::INVALID_MANDATE : ChargeFailureReason::GATEWAY_ERROR;
+            throw new ChargeFailedException($e->getMessage(), $reason, null, $e);
         } catch (ApiErrorException $e) {
-            throw new InvalidMandateException('Mandate does not exist');
+            throw new ChargeFailedException($e->getMessage(), ChargeFailureReason::GATEWAY_ERROR, null, $e);
         }
-        $response = $this->getClient()->paymentIntents->create([
-            'amount' => $amountInPence,
-            'currency' => 'gbp',
-            'customer' => $customerId,
-            'payment_method' => $mandate->getReference(),
-            'off_session' => true,
-            'confirm' => true,
-            'description' => $description
-        ]);
+        $currency = strtolower($this->getGateway()->getSetting('currency', 'gbp'));
+        try {
+            $response = $this->getClient()->paymentIntents->create([
+                'amount' => $amountInPence,
+                'currency' => $currency,
+                'customer' => $customerId,
+                'payment_method' => $mandate->getReference(),
+                'off_session' => true,
+                'confirm' => true,
+                'description' => $description
+            ]);
+        } catch (CardException $e) {
+            throw new ChargeFailedException($e->getMessage(), ChargeFailureReason::fromStripe($e->getStripeCode(), $e->getDeclineCode()), null, $e);
+        } catch (ApiErrorException $e) {
+            $reason = $e->getStripeCode() === 'resource_missing' ? ChargeFailureReason::INVALID_MANDATE : ChargeFailureReason::GATEWAY_ERROR;
+            throw new ChargeFailedException($e->getMessage(), $reason, null, $e);
+        }
         $payment = new Payment();
         $payment->setAmount($amountInPence);
-        $payment->setCurrency('gbp');
+        $payment->setCurrency($currency);
         $payment->setGateway($this->getGateway());
         $payment->setPaymentMethodName($mandate->getDescription());
         $payment->setMandate($mandate);
@@ -231,6 +245,14 @@ class Stripe extends AbstractProvider
         $payment->setProviderId($response->id);
         $this->payments->savePayment($payment);
         return $payment;
+    }
+
+    public function detachMandate(PaymentMandate $mandate): void
+    {
+        if (!$mandate->getReference()) {
+            throw new InvalidMandateException('Invalid mandate reference');
+        }
+        $this->getClient()->paymentMethods->detach($mandate->getReference());
     }
 
     public function getMandateBySetupIntentId(string $setupIntentId): ?PaymentMandate
@@ -264,6 +286,26 @@ class Stripe extends AbstractProvider
             }
         }
         return null;
+    }
+
+    public function getVerifiedWebhookEventId(PaymentWebhook $webhook): ?string
+    {
+        $secret = $this->getGateway()->getSetting('stripe_webhook_secret');
+        $signature = $webhook->getSingleHeader('stripe-signature');
+        if (!$webhook->getRequest() || !is_string($secret) || $secret === '' || !is_string($signature)) {
+            return null;
+        }
+        try {
+            $event = Webhook::constructEvent($webhook->getRequest()->getContent(), $signature, $secret);
+        } catch (SignatureVerificationException|\UnexpectedValueException $e) {
+            return null;
+        }
+        if (!is_string($event->id) || $event->id === '') {
+            return null;
+        }
+        $webhook->setVerified(true);
+        $webhook->setDecodedData($event->toArray());
+        return $event->id;
     }
 
     public function ingestWebhook(PaymentWebhook $webhook): void

@@ -19,6 +19,17 @@ class PaymentsRepository extends DefaultRepository
         return $this->selectSingleRowLock('payment', 'id', $id);
     }
 
+    public function getRefundedAmountPence(int $paymentId): int
+    {
+        $select = $this->getDb()->select('COALESCE(SUM(-p.amount), 0) AS refunded')->from($this->pt('payment'), 'p')
+            ->innerJoin('p', $this->pt('payment_status'), 's', 'p.status_id=s.id')
+            ->andWhere('p.parent_payment_id=:payment_id')
+            ->andWhere('p.amount < 0')
+            ->andWhere('s.failed=0')
+            ->setParameter('payment_id', $paymentId);
+        return (int)($this->getDb()->fetchAll($select)[0]['refunded'] ?? 0);
+    }
+
 
     public function getPaymentByProviderId(string $id): ?array
     {
@@ -66,6 +77,28 @@ class PaymentsRepository extends DefaultRepository
         }
     }
 
+    public function setDefaultMandate(int $customerId, int $mandateId): void
+    {
+        $query = $this->getDb()->createQueryBuilder()
+            ->update($this->pt('payment_mandate'))
+            ->set('is_default', 'CASE WHEN id = :mandate_id THEN 1 ELSE 0 END')
+            ->where('customer_id = :customer_id')
+            ->andWhere('deleted_at IS NULL')
+            ->setParameter('mandate_id', $mandateId)
+            ->setParameter('customer_id', $customerId);
+        $this->getDb()->query($query);
+    }
+
+    public function getDefaultMandateForCustomer(int $customerId): ?array
+    {
+        $select = $this->getDb()->select('m.*')->from($this->pt('payment_mandate'), 'm')
+            ->andWhere('m.customer_id=:customer_id')
+            ->andWhere('m.is_default=1')
+            ->andWhere('m.deleted_at IS NULL')
+            ->setParameter('customer_id', $customerId);
+        return $this->getDb()->fetchAll($select)[0] ?? null;
+    }
+
     public function getMandateStatusById(int $id): ?array
     {
         return $this->selectSingleRow('payment_mandate_status', 'id', $id);
@@ -95,6 +128,11 @@ class PaymentsRepository extends DefaultRepository
         if ($id) {
             $webhook->setId($id);
         }
+    }
+
+    public function getWebhookByEventId(int $gatewayId, string $eventId): ?array
+    {
+        return $this->selectRowByValues('payment_webhook', ['gateway_id' => $gatewayId, 'event_id' => $eventId]);
     }
 
     public function addHistoryToPayment(Payment $payment, string $entry, array $data = [], ?\DateTimeInterface $date = null): void
@@ -144,6 +182,7 @@ class PaymentsRepository extends DefaultRepository
         }
         $select = $this->getDb()->select('m.*')->from('payment_mandate', 'm')
             ->andWhere('m.customer_id=:customer_id')
+            ->andWhere('m.deleted_at IS NULL')
             ->setParameter('customer_id', $customer->getId());
 
         return $this->getDb()->fetchAll($select);
@@ -162,7 +201,8 @@ class PaymentsRepository extends DefaultRepository
     public function getMandatesByFilter(PaymentMandateFilter $filter): array
     {
         $select = $this->getDb()->select('m.*')->from('payment_mandate', 'm')
-            ->innerJoin('m', 'payment_mandate_status', 's', 'm.status_id=s.id');
+            ->innerJoin('m', 'payment_mandate_status', 's', 'm.status_id=s.id')
+            ->andWhere('m.deleted_at IS NULL');
 
         if ($filter->getCustomer() !== null) {
             $select->andWhere('m.customer_id=:customer_id')

@@ -33,6 +33,8 @@ class PaymentMandate
     private ?string $description = null;
     #[Filter('json_decode')]
     private array $metadata = [];
+    private bool $isDefault = false;
+    private ?\DateTimeImmutable $deletedAt = null;
 
     public function getId(): ?int
     {
@@ -170,6 +172,31 @@ class PaymentMandate
         $this->metadata = $metadata;
     }
 
+    public function isDefault(): bool
+    {
+        return $this->isDefault;
+    }
+
+    public function getIsDefault(): bool
+    {
+        return $this->isDefault;
+    }
+
+    public function setIsDefault(bool $isDefault): void
+    {
+        $this->isDefault = $isDefault;
+    }
+
+    public function getDeletedAt(): ?\DateTimeImmutable
+    {
+        return $this->deletedAt;
+    }
+
+    public function setDeletedAt(?\DateTimeImmutable $deletedAt): void
+    {
+        $this->deletedAt = $deletedAt;
+    }
+
     public function toArray(): array
     {
         return [
@@ -183,7 +210,9 @@ class PaymentMandate
             'setup_data' => $this->getSetupData(),
             'response_data' => $this->getResponseData(),
             'description' => $this->getDescription(),
-            'metadata' => $this->getMetadata()
+            'metadata' => $this->getMetadata(),
+            'is_default' => $this->isDefault(),
+            'deleted_at' => $this->getDeletedAt()?->format('Y-m-d H:i:s')
         ];
     }
 }

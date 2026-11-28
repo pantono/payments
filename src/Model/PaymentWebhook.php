@@ -16,6 +16,7 @@ class PaymentWebhook
     use SavableModel;
 
     private ?int $id = null;
+    private ?string $eventId = null;
     #[OneToOne(targetModel: PaymentGateway::class), FieldName('gateway_id')]
     private PaymentGateway $gateway;
     private \DateTimeImmutable $date;
@@ -43,6 +44,16 @@ class PaymentWebhook
     public function setId(?int $id): void
     {
         $this->id = $id;
+    }
+
+    public function getEventId(): ?string
+    {
+        return $this->eventId;
+    }
+
+    public function setEventId(?string $eventId): void
+    {
+        $this->eventId = $eventId;
     }
 
     public function getGateway(): PaymentGateway

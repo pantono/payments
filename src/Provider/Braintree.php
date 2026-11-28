@@ -18,11 +18,13 @@ use Braintree\Transaction;
 use Braintree\Exception\NotFound;
 use Pantono\Logger\Logger;
 use Pantono\Payments\Provider\Braintree\RequestLogger;
-use Pantono\Payments\Exception\UnableToChargeMandate;
 use Pantono\Payments\Exception\GenericMandateException;
 use Pantono\Payments\Exception\InvalidCallbackData;
 use Pantono\Payments\Exception\InvalidMandateCustomerData;
 use Pantono\Payments\Exception\InvalidPaymentGatewayConfiguration;
+use Pantono\Payments\Exception\ChargeFailedException;
+use Pantono\Payments\Exception\InvalidMandateException;
+use Pantono\Payments\Exception\ChargeFailureReason;
 
 class Braintree extends AbstractProvider
 {
@@ -62,15 +64,18 @@ class Braintree extends AbstractProvider
         if ($status === null) {
             throw new \RuntimeException('Payment status not set');
         }
-        if (!$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
-            throw new UnableToChargeMandate('Mandate is not available to charge');
+        if ($mandate->getDeletedAt() !== null || !$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
+            throw new ChargeFailedException('Mandate is not available to charge', ChargeFailureReason::INVALID_MANDATE);
         }
         if ($mandate->getPaymentGateway() === null) {
-            throw new UnableToChargeMandate('Mandate is not available to charge');
+            throw new ChargeFailedException('Mandate is not available to charge', ChargeFailureReason::INVALID_MANDATE);
+        }
+        if (!$mandate->getReference()) {
+            throw new ChargeFailedException('Invalid mandate reference', ChargeFailureReason::INVALID_MANDATE);
         }
         $customerId = $mandate->getCustomer()?->getExternalIdByType('braintree')?->getIdentifier();
         if (!$customerId) {
-            throw new GenericMandateException('Customer cannot be created on braintree');
+            throw new ChargeFailedException('Customer cannot be created on braintree', ChargeFailureReason::INVALID_MANDATE);
         }
         $saleParams = [
             'amount' => $amountInPence / 100,
@@ -82,8 +87,12 @@ class Braintree extends AbstractProvider
         if ($this->getGateway()->getSetting('merchantAccountId')) {
             $saleParams['merchantAccountId'] = $this->getGateway()->getSetting('merchantAccountId');
         }
-        $result = $this->requestLogger->request('transaction.sale', $saleParams,
-            fn() => $this->createClient()->transaction()->sale($saleParams));
+        try {
+            $result = $this->requestLogger->request('transaction.sale', $saleParams,
+                fn() => $this->createClient()->transaction()->sale($saleParams));
+        } catch (\Braintree\Exception $e) {
+            throw new ChargeFailedException($e->getMessage(), ChargeFailureReason::GATEWAY_ERROR, null, $e);
+        }
         $payment = new Payment();
         $payment->setMandate($mandate);
         $payment->setDateCreated(new \DateTimeImmutable());
@@ -121,8 +130,28 @@ class Braintree extends AbstractProvider
                 $payment->setResponseData($result->toArray());
                 $this->payments->savePayment($payment);
             }
+            $code = $result->transaction?->processorResponseCode;
+            if (!$code) {
+                $errors = $result->errors->deepAll();
+                $code = $errors[0]->code ?? null;
+            }
+            throw new ChargeFailedException($result->message ?? 'Braintree charge failed', ChargeFailureReason::fromBraintree($code === null ? null : (string)$code), $payment);
         }
         return $payment;
+    }
+
+    public function detachMandate(PaymentMandate $mandate): void
+    {
+        $reference = $mandate->getReference();
+        if (!$reference) {
+            throw new InvalidMandateException('Invalid mandate reference');
+        }
+        /** @var Successful|Error $result */
+        $result = $this->requestLogger->request('paymentMethod.delete', ['paymentMethodToken' => $reference],
+            fn() => $this->createClient()->paymentMethod()->delete($reference));
+        if (!$result->success) {
+            throw new GenericMandateException($result->message ?? 'Unable to detach mandate');
+        }
     }
 
     public function initiatePayment(Payment $payment): void
@@ -252,6 +281,22 @@ class Braintree extends AbstractProvider
             $mandate->setResponseData($result->paymentMethod->toArray());
         }
         $this->payments->saveMandate($mandate);
+    }
+
+    public function getVerifiedWebhookEventId(PaymentWebhook $webhook): ?string
+    {
+        $data = $webhook->getData();
+        if (!isset($data['bt_signature'], $data['bt_payload']) || !is_string($data['bt_signature']) || !is_string($data['bt_payload'])) {
+            return null;
+        }
+        try {
+            $notification = $this->createClient()->webhookNotification()->parse($data['bt_signature'], $data['bt_payload']);
+        } catch (\Braintree\Exception\InvalidSignature $e) {
+            return null;
+        }
+        $webhook->setVerified(true);
+        $webhook->setDecodedData($notification->toArray());
+        return 'braintree:' . hash('sha256', base64_decode($data['bt_payload'], true));
     }
 
     public function ingestWebhook(PaymentWebhook $webhook): void

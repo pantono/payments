@@ -26,6 +26,11 @@ abstract class AbstractProvider
 
     abstract public function ingestWebhook(PaymentWebhook $webhook): void;
 
+    public function getVerifiedWebhookEventId(PaymentWebhook $webhook): ?string
+    {
+        return null;
+    }
+
     abstract public function updatePaymentDetails(Payment $payment): void;
 
     public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description): Payment
@@ -36,6 +41,11 @@ abstract class AbstractProvider
     public function initiateMandate(PaymentMandate $mandate): void
     {
         throw new GatewayDoesNotSupportMandates('Gateway ' . $this->getGateway()->getProvider()->getName() . ' does not support mandates');
+    }
+
+    public function detachMandate(PaymentMandate $mandate): void
+    {
+        throw new GatewayDoesNotSupportMandates('Gateway ' . $this->getGateway()->getProvider()->getName() . ' does not support mandate deletion');
     }
 
     public function processMandate(PaymentMandate $mandate, array $data): void
