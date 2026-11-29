@@ -21,6 +21,7 @@ use Pantono\Payments\Event\PreGatewaySaveEvent;
 use Pantono\Payments\Event\PostGatewaySaveEvent;
 use Pantono\Contracts\Locator\LocatorInterface;
 use Pantono\Payments\Model\PaymentWebhook;
+use Pantono\Payments\Provider\ManualBankTransfer;
 use Symfony\Component\HttpFoundation\Request;
 use Pantono\Payments\Event\PaymentWebhookEvent;
 use Pantono\Customers\Model\Customer;
@@ -165,6 +166,21 @@ class Payments
         $event->setCurrent($payment);
         $event->setPrevious($previous);
         $this->dispatcher->dispatch($event);
+
+        $parent = $payment->getParentPayment();
+        $parentId = $parent?->getId();
+        if ($payment->getAmount() < 0 && $parent !== null && $parentId !== null && $payment->getStatus()->getId() === self::STATUS_COMPLETED) {
+            $completed = $this->repository->getCompletedRefundedAmountPence($parentId);
+            $statusId = $completed >= $parent->getAmount() ? self::STATUS_REFUNDED : self::STATUS_PART_REFUNDED;
+            $status = $this->getPaymentStatusById($statusId);
+            if ($status === null) {
+                throw new \RuntimeException('Refunded payment status does not exist');
+            }
+            if ($parent->getStatus()->getId() !== $statusId) {
+                $parent->setStatus($status);
+                $this->savePayment($parent);
+            }
+        }
     }
 
     public function saveMandate(PaymentMandate $mandate): void
@@ -300,27 +316,73 @@ class Payments
             throw new RefundNotAllowedException('Refund amount exceeds the refundable amount');
         }
         $amountInPence = abs($amountInPence);
-        if (!$payment->getStatus()->isCompleted() || $amountInPence === 0 || $amountInPence > $this->getRefundableAmountPence($payment)) {
+        if (!$payment->getStatus()->isCompleted() || $amountInPence === 0 || $payment->getId() === null) {
             throw new RefundNotAllowedException('Payment cannot be refunded for the requested amount');
         }
-        $refund = new Payment();
-        $refund->setDateCreated(new \DateTimeImmutable());
-        $refund->setDateUpdated(new \DateTimeImmutable());
-        $refund->setGateway($payment->getGateway());
-        $refund->setAmount((int)('-' . $amountInPence));
-        $refund->setCurrency($payment->getCurrency());
-        $refund->setReference($this->getAvailableToken());
-        $pendingStatus = $this->getPaymentStatusById(self::STATUS_PENDING);
-        if ($pendingStatus) {
+        $this->repository->beginTransaction();
+        try {
+            $row = $this->repository->selectSingleRowLock('payment', 'id', $payment->getId());
+            if ($row === null || $amountInPence > $this->getRefundableAmountPence($payment)) {
+                throw new RefundNotAllowedException('Payment cannot be refunded for the requested amount');
+            }
+            $refund = new Payment();
+            $refund->setDateCreated(new \DateTimeImmutable());
+            $refund->setDateUpdated(new \DateTimeImmutable());
+            $refund->setGateway($payment->getGateway());
+            $refund->setAmount(-$amountInPence);
+            $refund->setCurrency($payment->getCurrency());
+            $refund->setReference($this->getAvailableToken());
+            $pendingStatus = $this->getPaymentStatusById(self::STATUS_PENDING);
+            if ($pendingStatus === null) {
+                throw new \RuntimeException('Pending payment status does not exist');
+            }
             $refund->setStatus($pendingStatus);
+            $refund->setParentPayment($payment);
+            $this->savePayment($refund);
+            $this->repository->endTransaction();
+        } catch (\Throwable $e) {
+            $connection = $this->repository->getDb()->getDoctrineConnection();
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $e;
         }
-        $refund->setParentPayment($payment);
-        $this->savePayment($refund);
         if ($processWithGateway) {
             $refund->setProviderId($payment->getProviderId());
-            $this->getProviderController($payment->getGateway())->performRefund($refund, $amountInPence);
+            try {
+                $this->getProviderController($payment->getGateway())->performRefund($refund, $amountInPence);
+            } catch (\Throwable $e) {
+                $failed = $this->getPaymentStatusById(self::STATUS_FAILED);
+                if ($failed === null) {
+                    throw new \RuntimeException('Failed payment status does not exist', 0, $e);
+                }
+                $refund->setStatus($failed);
+                $data = $refund->getResponseData();
+                $data['error'] = $e->getMessage();
+                $refund->setResponseData($data);
+                $this->savePayment($refund);
+                throw $e;
+            }
         }
         return $refund;
+    }
+
+    public function markRefundPaid(Payment $refund, ?string $reference = null): void
+    {
+        if ($refund->getId() === null || $refund->getAmount() >= 0 || $refund->getParentPayment() === null ||
+            !($this->getProviderController($refund->getGateway()) instanceof ManualBankTransfer) || !$refund->getStatus()->isPending()) {
+            throw new RefundNotAllowedException('Only pending manual refunds can be marked paid');
+        }
+        $status = $this->getPaymentStatusById(self::STATUS_COMPLETED);
+        if ($status === null) {
+            throw new \RuntimeException('Completed payment status does not exist');
+        }
+        $data = $refund->getResponseData();
+        $data['reference'] = $reference;
+        $refund->setResponseData($data);
+        $refund->setStatus($status);
+        $this->savePayment($refund);
+        $this->addHistoryToPayment($refund, 'Manual refund marked paid', ['reference' => $reference]);
     }
 
     public function addHistoryToPayment(Payment $payment, string $entry, array $data = [], ?\DateTimeInterface $date = null): void

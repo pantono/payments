@@ -339,7 +339,7 @@ class Stripe extends AbstractProvider
     public function performRefund(Payment $payment, int $amountInPence): void
     {
         if (!$payment->getProviderId()) {
-            throw new RefundFailedException('Payment provider id not found');
+            throw new RefundFailedException('The original payment has no provider reference, so it can\'t be refunded automatically');
         }
         $output = $this->getClient()->refunds->create([
             'payment_intent' => $payment->getProviderId(),

@@ -12,6 +12,69 @@ use Pantono\Customers\Customers;
 
 class StripeWebhookProcessorTest extends TestCase
 {
+    public function testRefundUpdatedSavesCompletedRefund(): void
+    {
+        $refund = new Payment();
+        $status = new PaymentStatus();
+        $payments = $this->createMock(Payments::class);
+        $payments->expects($this->once())->method('getPaymentByProviderId')->with('re_123')->willReturn($refund);
+        $payments->expects($this->once())->method('getPaymentStatusById')->with(Payments::STATUS_COMPLETED)->willReturn($status);
+        $payments->expects($this->once())->method('savePayment')->with($refund);
+        $event = Event::constructFrom([
+            'type' => Event::REFUND_UPDATED,
+            'data' => ['object' => ['id' => 're_123', 'object' => 'refund', 'status' => 'succeeded']],
+        ]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+
+        $this->assertSame($status, $refund->getStatus());
+        $this->assertSame('succeeded', $refund->getResponseData()['status']);
+    }
+
+    public function testRefundFailedWebhookSavesFailedRefund(): void
+    {
+        $refund = new Payment();
+        $status = new PaymentStatus();
+        $payments = $this->createMock(Payments::class);
+        $payments->expects($this->once())->method('getPaymentByProviderId')->with('re_123')->willReturn($refund);
+        $payments->expects($this->once())->method('getPaymentStatusById')->with(Payments::STATUS_FAILED)->willReturn($status);
+        $payments->expects($this->once())->method('savePayment')->with($refund);
+        $event = Event::constructFrom([
+            'type' => Event::REFUND_FAILED,
+            'data' => ['object' => ['id' => 're_123', 'object' => 'refund', 'status' => 'failed']],
+        ]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+
+        $this->assertSame($status, $refund->getStatus());
+    }
+
+    public function testPendingRefundUpdateDoesNotOverwriteExistingStatus(): void
+    {
+        $payments = $this->createMock(Payments::class);
+        $payments->expects($this->never())->method('getPaymentByProviderId');
+        $payments->expects($this->never())->method('savePayment');
+        $event = Event::constructFrom([
+            'type' => Event::REFUND_UPDATED,
+            'data' => ['object' => ['id' => 're_123', 'object' => 'refund', 'status' => 'pending']],
+        ]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+    }
+
+    public function testUnknownRefundUpdateIsIgnored(): void
+    {
+        $payments = $this->createMock(Payments::class);
+        $payments->expects($this->once())->method('getPaymentByProviderId')->with('re_unknown')->willReturn(null);
+        $payments->expects($this->never())->method('savePayment');
+        $event = Event::constructFrom([
+            'type' => Event::REFUND_UPDATED,
+            'data' => ['object' => ['id' => 're_unknown', 'object' => 'refund', 'status' => 'succeeded']],
+        ]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+    }
+
     public function testPaymentIntentSucceededSetsCardDataAuthCodeAndPaymentMethodName(): void
     {
         $payment = $this->processPaymentIntentSucceeded([

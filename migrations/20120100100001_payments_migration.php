@@ -39,8 +39,8 @@ final class PaymentsMigration extends BasePantonoMigration
             ['id' => 2, 'name' => 'Completed', 'completed' => 1, 'pending' => 0, 'failed' => 0, 'refund' => 0],
             ['id' => 3, 'name' => 'Failed', 'completed' => 0, 'pending' => 0, 'failed' => 1, 'refund' => 0],
             ['id' => 4, 'name' => 'Chargeback', 'completed' => 0, 'pending' => 0, 'failed' => 1, 'refund' => 0],
-            ['id' => 5, 'name' => 'Refunded', 'completed' => 0, 'pending' => 0, 'failed' => 0, 'refund' => 1],
-            ['id' => 6, 'name' => 'Part Refunded', 'completed' => 0, 'pending' => 0, 'failed' => 0, 'refund' => 1],
+            ['id' => 5, 'name' => 'Refunded', 'completed' => 1, 'pending' => 0, 'failed' => 0, 'refund' => 1],
+            ['id' => 6, 'name' => 'Part Refunded', 'completed' => 1, 'pending' => 0, 'failed' => 0, 'refund' => 1],
         ]);
 
         $this->tablePrefix('payment_mandate_status')

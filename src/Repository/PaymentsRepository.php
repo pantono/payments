@@ -25,7 +25,18 @@ class PaymentsRepository extends DefaultRepository
             ->innerJoin('p', $this->pt('payment_status'), 's', 'p.status_id=s.id')
             ->andWhere('p.parent_payment_id=:payment_id')
             ->andWhere('p.amount < 0')
-            ->andWhere('s.failed=0')
+            ->andWhere('s.failed=FALSE')
+            ->setParameter('payment_id', $paymentId);
+        return (int)($this->getDb()->fetchAll($select)[0]['refunded'] ?? 0);
+    }
+
+    public function getCompletedRefundedAmountPence(int $paymentId): int
+    {
+        $select = $this->getDb()->select('COALESCE(SUM(-p.amount), 0) AS refunded')->from($this->pt('payment'), 'p')
+            ->innerJoin('p', $this->pt('payment_status'), 's', 'p.status_id=s.id')
+            ->andWhere('p.parent_payment_id=:payment_id')
+            ->andWhere('p.amount < 0')
+            ->andWhere('s.completed=TRUE')
             ->setParameter('payment_id', $paymentId);
         return (int)($this->getDb()->fetchAll($select)[0]['refunded'] ?? 0);
     }
@@ -81,7 +92,7 @@ class PaymentsRepository extends DefaultRepository
     {
         $query = $this->getDb()->createQueryBuilder()
             ->update($this->pt('payment_mandate'))
-            ->set('is_default', 'CASE WHEN id = :mandate_id THEN 1 ELSE 0 END')
+            ->set('is_default', 'CASE WHEN id = :mandate_id THEN TRUE ELSE FALSE END')
             ->where('customer_id = :customer_id')
             ->andWhere('deleted_at IS NULL')
             ->setParameter('mandate_id', $mandateId)
@@ -93,7 +104,7 @@ class PaymentsRepository extends DefaultRepository
     {
         $select = $this->getDb()->select('m.*')->from($this->pt('payment_mandate'), 'm')
             ->andWhere('m.customer_id=:customer_id')
-            ->andWhere('m.is_default=1')
+            ->andWhere('m.is_default IS TRUE')
             ->andWhere('m.deleted_at IS NULL')
             ->setParameter('customer_id', $customerId);
         return $this->getDb()->fetchAll($select)[0] ?? null;

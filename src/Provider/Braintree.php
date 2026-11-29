@@ -116,8 +116,7 @@ class Braintree extends AbstractProvider
             foreach ($result->transaction->statusHistory as $item) {
                 $this->payments->addHistoryToPayment($payment, 'Braintree: ' . $item->status, $item->toArray(), $item->timestamp);
             }
-            $payment->setCardData($result->transaction->creditCardDetails->toArray());
-            $payment->setPaymentMethodName($result->transaction->creditCardDetails->maskedNumber);
+            $this->updatePaymentInstrument($payment, $result->transaction);
             $payment->setAuthCode($result->transaction->paymentReceipt['processorAuthorizationCode']);;
             $payment->setCurrency($result->transaction->currencyIsoCode);
             $this->payments->savePayment($payment);
@@ -314,63 +313,97 @@ class Braintree extends AbstractProvider
 
     public function performRefund(Payment $payment, int $amountInPence): void
     {
-        $parent = $payment->getParentPayment();
-        if ($parent && $parent->getProviderId()) {
-            $current = $this->requestLogger->request('transaction.find', ['transactionId' => $parent->getProviderId()],
-                fn() => $this->createClient()->transaction()->find($parent->getProviderId()));
+        try {
+            $parent = $payment->getParentPayment();
+            if (!$parent || !$parent->getProviderId()) {
+                throw new RefundFailedException('The original payment has no provider reference, so it can\'t be refunded automatically');
+            }
+            $id = $parent->getProviderId();
+            try {
+                $current = $this->requestLogger->request('transaction.find', ['transactionId' => $id],
+                    fn() => $this->createClient()->transaction()->find($id));
+            } catch (NotFound $e) {
+                throw new RefundFailedException('Parent transaction does not exist');
+            }
             if ($current instanceof NotFound) {
                 throw new RefundFailedException('Parent transaction does not exist');
             }
             $transData = $current->toArray();
             $status = $transData['status'] ?? null;
-            if ($status === 'submitted_for_settlement') {
-                throw new RefundFailedException('Transaction cannot be refunded until it has been settled');
-            }
-            if ($amountInPence !== 0) {
+            $method = 'refund';
+            if (in_array($status, ['authorized', 'submitted_for_settlement', 'settling', 'settlement_pending'], true)) {
+                if (in_array($status, ['settling', 'settlement_pending'], true) ||
+                    ($amountInPence !== 0 && $amountInPence !== $parent->getAmount())) {
+                    throw new RefundFailedException('This payment has not settled yet, so only the full amount can be cancelled when voidable. Try a refund after it settles (usually the next working day).');
+                }
+                $method = 'void';
+                $result = $this->requestLogger->request('transaction.void', ['transactionId' => $id],
+                    fn() => $this->createClient()->transaction()->void($id));
+            } elseif ($amountInPence !== 0) {
                 $amount = number_format($amountInPence / 100, 2, '.', '');
                 $result = $this->requestLogger->request('transaction.refund', [
-                    'transactionId' => $parent->getProviderId(), 'amount' => $amount,
-                ], fn() => $this->createClient()->transaction()->refund($parent->getProviderId(), $amount));
+                    'transactionId' => $id, 'amount' => $amount,
+                ], fn() => $this->createClient()->transaction()->refund($id, $amount));
             } else {
-                $result = $this->requestLogger->request('transaction.refund', ['transactionId' => $parent->getProviderId()],
-                    fn() => $this->createClient()->transaction()->refund($parent->getProviderId()));
+                $result = $this->requestLogger->request('transaction.refund', ['transactionId' => $id],
+                    fn() => $this->createClient()->transaction()->refund($id));
             }
-            if ($result instanceof Successful) {
-                $this->updatePaymentSuccess($payment, $result->transaction);
-            } else {
-                $failedStatus = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
-                if ($failedStatus) {
-                    $payment->setStatus($failedStatus);
-                }
-                $message = 'Unknown Error';
-                //@phpstan-ignore-next-line
-                if ($result instanceof Error) {
-                    $resultArray = $result->toArray();
-                    $message = $resultArray['message'];
-                }
-                $payment->setResponseData(['error' => $message]);
-                $this->payments->savePayment($payment);
-                throw new RefundFailedException($message);
+            if (!$result instanceof Successful) {
+                throw new RefundFailedException($result instanceof Error ? ($result->message ?? 'Unknown Error') : 'Unknown Error');
             }
+        } catch (\Throwable $e) {
+            $failedStatus = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
+            if ($failedStatus) {
+                $payment->setStatus($failedStatus);
+            }
+            $payment->setResponseData(['error' => $e->getMessage()]);
+            $this->payments->savePayment($payment);
+            throw $e;
         }
+        $this->updatePaymentSuccess($payment, $result->transaction, $method === 'void');
     }
 
-    private function updatePaymentSuccess(Payment $payment, Transaction $transaction): void
+    private function updatePaymentSuccess(Payment $payment, Transaction $transaction, bool $void = false): void
     {
         $status = $this->payments->getPaymentStatusById(Payments::STATUS_COMPLETED);
         if ($status) {
             $payment->setStatus($status);
         }
         $payment->setProviderId($transaction->id);
-        $payment->setResponseData($transaction->toArray());
+        $response = $transaction->toArray();
+        if ($void) {
+            $response['method'] = 'void';
+        }
+        $payment->setResponseData($response);
         foreach ($transaction->statusHistory as $item) {
             $this->payments->addHistoryToPayment($payment, 'Braintree: ' . $item->status, $item->toArray(), $item->timestamp);
         }
-        $payment->setCardData($transaction->creditCardDetails->toArray());
-        $payment->setPaymentMethodName($transaction->creditCardDetails->maskedNumber);
+        $this->updatePaymentInstrument($payment, $transaction);
         $payment->setAuthCode($transaction->processorAuthorizationCode);;
         $payment->setCurrency($transaction->currencyIsoCode);
         $this->payments->savePayment($payment);
+    }
+
+    private function updatePaymentInstrument(Payment $payment, Transaction $transaction): void
+    {
+        $type = $transaction->paymentInstrumentType ?? 'credit_card';
+        $payment->setCardData([]);
+        if ($type === 'credit_card') {
+            $details = $transaction->creditCardDetails ?? null;
+            $payment->setCardData($details?->toArray() ?? []);
+            $payment->setPaymentMethodName($details->maskedNumber ?? $type);
+        } elseif ($type === 'paypal_account') {
+            $email = $transaction->paypalDetails->payerEmail ?? null;
+            $payment->setPaymentMethodName($email ? 'PayPal (' . $email . ')' : 'PayPal');
+        } else {
+            $property = match ($type) {
+                'apple_pay_card' => 'applePayCardDetails',
+                'android_pay_card', 'google_pay_card' => 'googlePayCardDetails',
+                default => null,
+            };
+            $details = $property ? ($transaction->$property ?? null) : null;
+            $payment->setPaymentMethodName(($details->description ?? null) ?: $type);
+        }
     }
 
     private function updatePaymentError(Payment $payment, Error $error): void

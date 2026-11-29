@@ -167,9 +167,29 @@ class StripeWebhookProcessor
 
         if ($this->event->type === Event::REFUND_CREATED) {
             $id = $this->parameters->get('payment_intent');
-            $payment = $this->payments->getPaymentByProviderId($id);
+            $payment = is_string($id) && $id !== '' ? $this->payments->getPaymentByProviderId($id) : null;
             if ($payment) {
-                $this->logHistoryForAttemptId($this->parameters->get('payment_intent'), 'Refund created', $this->parameters->all());
+                $this->logHistoryForAttemptId($id, 'Refund created', $this->parameters->all());
+            }
+        }
+        if (in_array($this->event->type, [Event::REFUND_CREATED, Event::REFUND_UPDATED, Event::REFUND_FAILED], true)) {
+            $id = $this->parameters->get('id');
+            $statusId = match ($this->parameters->get('status')) {
+                'succeeded' => Payments::STATUS_COMPLETED,
+                'failed', 'cancelled' => Payments::STATUS_FAILED,
+                default => null,
+            };
+            if (is_string($id) && $id !== '' && $statusId !== null) {
+                $refund = $this->payments->getPaymentByProviderId($id);
+                if ($refund) {
+                    $status = $this->payments->getPaymentStatusById($statusId);
+                    if (!$status) {
+                        throw new \RuntimeException('Payment status not found');
+                    }
+                    $refund->setStatus($status);
+                    $refund->setResponseData($this->parameters->all());
+                    $this->payments->savePayment($refund);
+                }
             }
         }
     }
