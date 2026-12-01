@@ -28,6 +28,7 @@ use Pantono\Payments\Exception\ChargeFailedException;
 use Stripe\Exception\CardException;
 use Stripe\Exception\InvalidRequestException;
 use Pantono\Payments\Exception\ChargeFailureReason;
+use Pantono\Payments\Exception\UnableToChargeMandate;
 
 class Stripe extends AbstractProvider
 {
@@ -122,16 +123,18 @@ class Stripe extends AbstractProvider
                     }
                 }
             }
-            if ($intent->status === 'failed') {
+            if ($intent->status === 'canceled' && $payment->getStatus()->getId() !== Payments::STATUS_COMPLETED) {
                 $status = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
-                $payment->setResponseData($intent->toArray());
-                if ($status) {
-                    $payment->setStatus($status);
+                if (!$status) {
+                    throw new \RuntimeException('Payment status not found');
                 }
+                $payment->setResponseData($intent->toArray());
+                $payment->setStatus($status);
             }
         } catch (ApiErrorException $e) {
             return;
         }
+        $this->payments->savePayment($payment);
     }
 
     public function initiateMandate(PaymentMandate $mandate): void
@@ -191,59 +194,95 @@ class Stripe extends AbstractProvider
         $this->getPayments()->saveMandate($mandate);
     }
 
-    public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description = 'Recurring charge'): Payment
+    public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description = 'Recurring charge', ?string $idempotencyKey = null): Payment
     {
         $status = $this->payments->getPaymentStatusById(Payments::STATUS_PENDING);
         if ($status === null) {
             throw new \RuntimeException('Payment status not set');
         }
         if ($mandate->getDeletedAt() !== null || !$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
-            throw new ChargeFailedException('Mandate is not available to charge', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Mandate is not available to charge');
         }
         $customerId = $mandate->getCustomer()?->getExternalIdByType('stripe')?->getIdentifier();
         if (!$customerId) {
-            throw new ChargeFailedException('Stripe customer id not found', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Stripe customer id not found');
         }
         if (!$mandate->getReference()) {
-            throw new ChargeFailedException('Invalid mandate reference', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Invalid mandate reference');
         }
         try {
             $this->getClient()->paymentMethods->retrieve($mandate->getReference());
         } catch (InvalidRequestException $e) {
-            $reason = $e->getStripeCode() === 'resource_missing' ? ChargeFailureReason::INVALID_MANDATE : ChargeFailureReason::GATEWAY_ERROR;
-            throw new ChargeFailedException($e->getMessage(), $reason, null, $e);
+            if ($e->getStripeCode() === 'resource_missing') {
+                throw new InvalidMandateException($e->getMessage(), 0, $e);
+            }
+            throw new UnableToChargeMandate($e->getMessage(), 0, $e);
         } catch (ApiErrorException $e) {
-            throw new ChargeFailedException($e->getMessage(), ChargeFailureReason::GATEWAY_ERROR, null, $e);
+            throw new UnableToChargeMandate($e->getMessage(), 0, $e);
         }
         $currency = strtolower($this->getGateway()->getSetting('currency', 'gbp'));
+        $params = [
+            'amount' => $amountInPence,
+            'currency' => $currency,
+            'customer' => $customerId,
+            'payment_method' => $mandate->getReference(),
+            'off_session' => true,
+            'confirm' => true,
+            'description' => $description
+        ];
+        $error = null;
         try {
-            $response = $this->getClient()->paymentIntents->create([
-                'amount' => $amountInPence,
-                'currency' => $currency,
-                'customer' => $customerId,
-                'payment_method' => $mandate->getReference(),
-                'off_session' => true,
-                'confirm' => true,
-                'description' => $description
-            ]);
+            $response = $this->getClient()->paymentIntents->create($params, $idempotencyKey !== null ? ['idempotency_key' => $idempotencyKey] : null);
         } catch (CardException $e) {
-            throw new ChargeFailedException($e->getMessage(), ChargeFailureReason::fromStripe($e->getStripeCode(), $e->getDeclineCode()), null, $e);
+            $intent = $e->getJsonBody()['error']['payment_intent'] ?? null;
+            if (!is_array($intent) || empty($intent['id'])) {
+                throw new UnableToChargeMandate($e->getMessage(), 0, $e);
+            }
+            $response = PaymentIntent::constructFrom($intent);
+            $error = $e;
+        } catch (InvalidRequestException $e) {
+            throw new UnableToChargeMandate($e->getMessage(), 0, $e);
         } catch (ApiErrorException $e) {
-            $reason = $e->getStripeCode() === 'resource_missing' ? ChargeFailureReason::INVALID_MANDATE : ChargeFailureReason::GATEWAY_ERROR;
-            throw new ChargeFailedException($e->getMessage(), $reason, null, $e);
+            throw new UnableToChargeMandate($e->getMessage(), 0, $e);
         }
-        $payment = new Payment();
+        if (!is_string($response->id) || $response->id === '') {
+            throw new UnableToChargeMandate('Stripe returned a payment intent without an id');
+        }
+        $intentStatus = $response->toArray()['status'] ?? null;
+        if (!in_array($intentStatus, ['succeeded', 'canceled', 'processing', 'requires_action', 'requires_payment_method', 'requires_confirmation', 'requires_capture'], true)) {
+            throw new UnableToChargeMandate('Stripe returned an unknown status for payment intent ' . $response->id, 0, $error);
+        }
+        $failed = $intentStatus === 'canceled';
+        $statusId = $failed ? Payments::STATUS_FAILED : ($intentStatus === 'succeeded' ? Payments::STATUS_COMPLETED : Payments::STATUS_PENDING);
+        $status = $this->payments->getPaymentStatusById($statusId);
+        if ($status === null) {
+            throw new UnableToChargeMandate('Payment status not set for Stripe intent ' . $response->id);
+        }
+        $payment = $this->payments->getPaymentByProviderId($response->id);
+        if ($payment && $payment->getStatus()->getId() === Payments::STATUS_COMPLETED && $intentStatus !== 'succeeded') {
+            throw new UnableToChargeMandate('Stripe returned an outdated outcome for completed payment intent ' . $response->id);
+        }
+        if ($payment === null) {
+            $payment = new Payment();
+            $payment->setDateCreated(new \DateTimeImmutable());
+        }
         $payment->setAmount($amountInPence);
         $payment->setCurrency($currency);
         $payment->setGateway($this->getGateway());
         $payment->setPaymentMethodName($mandate->getDescription());
         $payment->setMandate($mandate);
         $payment->setReference($description);
-        $payment->setDateCreated(new \DateTimeImmutable());
         $payment->setDateUpdated(new \DateTimeImmutable());
         $payment->setStatus($status);
         $payment->setProviderId($response->id);
+        $payment->setRequestData($params);
+        $payment->setResponseData($error?->getJsonBody() ?? $response->toArray());
         $this->payments->savePayment($payment);
+        if ($failed) {
+            $lastError = $response->toArray()['last_payment_error'] ?? [];
+            $reason = $error ? ChargeFailureReason::fromStripe($error->getStripeCode(), $error->getDeclineCode()) : ChargeFailureReason::fromStripe($lastError['code'] ?? null, $lastError['decline_code'] ?? null);
+            throw new ChargeFailedException($error?->getMessage() ?? 'Stripe payment intent failed: ' . $intentStatus, $reason, $payment, $error);
+        }
         return $payment;
     }
 

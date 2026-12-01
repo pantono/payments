@@ -136,14 +136,22 @@ class StripeWebhookProcessor
         }
 
         if ($this->event->type === Event::PAYMENT_INTENT_PAYMENT_FAILED) {
-            $status = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
+            $this->logHistoryForAttemptId($this->parameters->get('id'), 'Stripe payment failed webhook received', $this->parameters->all());
+        }
+
+        if ($this->event->type === Event::PAYMENT_INTENT_CANCELED) {
             $payment = $this->payments->getPaymentByProviderId($this->parameters->get('id'));
-            $this->logHistoryForAttemptId($this->parameters->get('id'), 'Stripe payment failed webhook received', $this->parameters->all(), $status);
             if ($payment) {
-                if ($status) {
+                $this->payments->addHistoryToPayment($payment, 'Stripe payment canceled webhook received', $this->parameters->all());
+                if ($payment->getStatus()->getId() !== Payments::STATUS_COMPLETED) {
+                    $status = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
+                    if (!$status) {
+                        throw new \RuntimeException('Payment status not found');
+                    }
                     $payment->setStatus($status);
+                    $payment->setResponseData($this->parameters->all());
+                    $this->payments->savePayment($payment);
                 }
-                $this->payments->savePayment($payment);
             }
         }
 

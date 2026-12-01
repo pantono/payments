@@ -25,6 +25,7 @@ use Pantono\Payments\Exception\InvalidPaymentGatewayConfiguration;
 use Pantono\Payments\Exception\ChargeFailedException;
 use Pantono\Payments\Exception\InvalidMandateException;
 use Pantono\Payments\Exception\ChargeFailureReason;
+use Pantono\Payments\Exception\UnableToChargeMandate;
 
 class Braintree extends AbstractProvider
 {
@@ -54,28 +55,35 @@ class Braintree extends AbstractProvider
         $transaction = $this->requestLogger->request('transaction.find', ['transactionId' => $payment->getProviderId()],
             fn() => $this->createClient()->transaction()->find($payment->getProviderId()));
         if ($transaction instanceof Transaction) {
-            $this->updatePaymentSuccess($payment, $transaction);
+            if ($payment->getMandate() !== null) {
+                $this->updateMandatePayment($payment, $transaction);
+            } else {
+                $this->updatePaymentSuccess($payment, $transaction);
+            }
         }
     }
 
-    public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description): Payment
+    public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description, ?string $idempotencyKey = null): Payment
     {
+        if ($idempotencyKey !== null) {
+            throw new UnableToChargeMandate('Braintree does not support idempotency keys for mandate charges');
+        }
         $status = $this->payments->getPaymentStatusById(Payments::STATUS_PENDING);
         if ($status === null) {
             throw new \RuntimeException('Payment status not set');
         }
         if ($mandate->getDeletedAt() !== null || !$mandate->getStatus() || $mandate->getStatus()->isActive() === false) {
-            throw new ChargeFailedException('Mandate is not available to charge', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Mandate is not available to charge');
         }
         if ($mandate->getPaymentGateway() === null) {
-            throw new ChargeFailedException('Mandate is not available to charge', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Mandate is not available to charge');
         }
         if (!$mandate->getReference()) {
-            throw new ChargeFailedException('Invalid mandate reference', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Invalid mandate reference');
         }
         $customerId = $mandate->getCustomer()?->getExternalIdByType('braintree')?->getIdentifier();
         if (!$customerId) {
-            throw new ChargeFailedException('Customer cannot be created on braintree', ChargeFailureReason::INVALID_MANDATE);
+            throw new InvalidMandateException('Customer cannot be created on braintree');
         }
         $saleParams = [
             'amount' => $amountInPence / 100,
@@ -90,8 +98,8 @@ class Braintree extends AbstractProvider
         try {
             $result = $this->requestLogger->request('transaction.sale', $saleParams,
                 fn() => $this->createClient()->transaction()->sale($saleParams));
-        } catch (\Braintree\Exception $e) {
-            throw new ChargeFailedException($e->getMessage(), ChargeFailureReason::GATEWAY_ERROR, null, $e);
+        } catch (\Throwable $e) {
+            throw new UnableToChargeMandate($e->getMessage(), 0, $e);
         }
         $payment = new Payment();
         $payment->setMandate($mandate);
@@ -101,42 +109,81 @@ class Braintree extends AbstractProvider
         if ($mandate->getPaymentGateway()) {
             $payment->setGateway($mandate->getPaymentGateway());
         }
-        $status = $this->payments->getPaymentStatusById(Payments::STATUS_PENDING);
-        if ($status) {
-            $payment->setStatus($status);
-        }
+        $payment->setStatus($status);
         if ($result instanceof Successful) {
-            $status = $this->payments->getPaymentStatusById(Payments::STATUS_COMPLETED);
-            if ($status) {
-                $payment->setStatus($status);
+            $transaction = $result->transaction ?? null;
+            if (!$transaction instanceof Transaction) {
+                throw new UnableToChargeMandate('Braintree returned a success without a transaction');
             }
-            $payment->setProviderId($result->transaction->id);
-            $payment->setReference($result->transaction->id);
-            $payment->setResponseData($result->transaction->toArray());
-            foreach ($result->transaction->statusHistory as $item) {
-                $this->payments->addHistoryToPayment($payment, 'Braintree: ' . $item->status, $item->toArray(), $item->timestamp);
-            }
-            $this->updatePaymentInstrument($payment, $result->transaction);
-            $payment->setAuthCode($result->transaction->paymentReceipt['processorAuthorizationCode']);;
-            $payment->setCurrency($result->transaction->currencyIsoCode);
-            $this->payments->savePayment($payment);
-        } else {
-            if ($payment->getStatus()->getId() !== Payments::STATUS_COMPLETED) {
-                $status = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
-                if ($status) {
-                    $payment->setStatus($status);
+            if ($this->isTerminalMandateFailure($transaction->status ?? null)) {
+                if (!$this->payments->getPaymentStatusById(Payments::STATUS_FAILED)) {
+                    throw new ChargeFailedException('Braintree transaction ' . $transaction->status . ' (' . ($transaction->id ?? 'unknown') . '); failed payment status not configured', ChargeFailureReason::fromBraintree($transaction->processorResponseCode ?? null));
                 }
-                $payment->setResponseData($result->toArray());
-                $this->payments->savePayment($payment);
+                $this->updateMandatePayment($payment, $transaction);
+                throw new ChargeFailedException('Braintree transaction ' . $transaction->status, ChargeFailureReason::fromBraintree($transaction->processorResponseCode ?? null), $payment);
             }
-            $code = $result->transaction?->processorResponseCode;
+            $this->updateMandatePayment($payment, $transaction);
+        } elseif ($result instanceof Error) {
+            $transaction = $result->transaction;
+            $code = $transaction?->processorResponseCode;
             if (!$code) {
                 $errors = $result->errors->deepAll();
                 $code = $errors[0]->code ?? null;
             }
-            throw new ChargeFailedException($result->message ?? 'Braintree charge failed', ChargeFailureReason::fromBraintree($code === null ? null : (string)$code), $payment);
+            $reason = ChargeFailureReason::fromBraintree($code === null ? null : (string)$code);
+            $terminal = $this->isTerminalMandateFailure($transaction?->status) || ($transaction === null && $reason !== ChargeFailureReason::GATEWAY_ERROR);
+            if ($transaction) {
+                $payment->setProviderId($transaction->id ?? null);
+                $payment->setReference($transaction->id ?? null);
+            }
+            if ($terminal) {
+                $failed = $this->payments->getPaymentStatusById(Payments::STATUS_FAILED);
+                if (!$failed) {
+                    throw new ChargeFailedException(($result->message ?? 'Braintree charge failed') . ' (transaction ' . ($transaction?->id ?? 'unknown') . '); failed payment status not configured', $reason);
+                }
+                $payment->setStatus($failed);
+            }
+            $payment->setResponseData($result->toArray());
+            $this->payments->savePayment($payment);
+            if ($terminal) {
+                throw new ChargeFailedException($result->message ?? 'Braintree charge failed', $reason, $payment);
+            }
+            throw new UnableToChargeMandate($result->message ?? 'Braintree charge outcome is unknown');
+        } else {
+            throw new UnableToChargeMandate('Unexpected Braintree charge response');
         }
         return $payment;
+    }
+
+    private function isTerminalMandateFailure(?string $status): bool
+    {
+        return in_array($status, ['processor_declined', 'gateway_rejected', 'failed', 'settlement_declined', 'voided'], true);
+    }
+
+    private function updateMandatePayment(Payment $payment, Transaction $transaction): void
+    {
+        $statusId = match (true) {
+            $transaction->status === 'settled' => Payments::STATUS_COMPLETED,
+            $this->isTerminalMandateFailure($transaction->status ?? null) => Payments::STATUS_FAILED,
+            default => Payments::STATUS_PENDING,
+        };
+        $status = $this->payments->getPaymentStatusById($statusId);
+        if ($statusId === Payments::STATUS_FAILED && !$status) {
+            throw new \RuntimeException('Failed payment status not configured');
+        }
+        if ($status) {
+            $payment->setStatus($status);
+        }
+        $payment->setProviderId($transaction->id);
+        $payment->setReference($transaction->id);
+        $payment->setResponseData($transaction->toArray());
+        foreach ($transaction->statusHistory ?? [] as $item) {
+            $this->payments->addHistoryToPayment($payment, 'Braintree: ' . $item->status, $item->toArray(), $item->timestamp);
+        }
+        $this->updatePaymentInstrument($payment, $transaction);
+        $payment->setAuthCode($transaction->processorAuthorizationCode ?? null);
+        $payment->setCurrency($transaction->currencyIsoCode ?? null);
+        $this->payments->savePayment($payment);
     }
 
     public function detachMandate(PaymentMandate $mandate): void

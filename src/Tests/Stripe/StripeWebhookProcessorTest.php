@@ -12,6 +12,88 @@ use Pantono\Customers\Customers;
 
 class StripeWebhookProcessorTest extends TestCase
 {
+    public function testCanceledIntentMarksPendingPaymentFailedWithDetails(): void
+    {
+        $pending = new PaymentStatus();
+        $pending->setId(Payments::STATUS_PENDING);
+        $failed = new PaymentStatus();
+        $failed->setId(Payments::STATUS_FAILED);
+        $payment = new Payment();
+        $payment->setStatus($pending);
+        $data = ['id' => 'pi_123', 'status' => 'canceled', 'cancellation_reason' => 'abandoned'];
+        $payments = $this->createMock(Payments::class);
+        $payments->method('getPaymentByProviderId')->with('pi_123')->willReturn($payment);
+        $payments->expects($this->once())->method('getPaymentStatusById')->with(Payments::STATUS_FAILED)->willReturn($failed);
+        $payments->expects($this->once())->method('addHistoryToPayment')->with($payment, $this->anything(), $data);
+        $payments->expects($this->once())->method('savePayment')->with($payment);
+        $event = Event::constructFrom(['type' => Event::PAYMENT_INTENT_CANCELED, 'data' => ['object' => $data]]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+
+        $this->assertSame($failed, $payment->getStatus());
+        $this->assertSame($data, $payment->getResponseData());
+    }
+
+    public function testLateCancellationDoesNotOverwriteCompletedPayment(): void
+    {
+        $completed = new PaymentStatus();
+        $completed->setId(Payments::STATUS_COMPLETED);
+        $payment = new Payment();
+        $payment->setStatus($completed);
+        $payment->setResponseData(['status' => 'succeeded']);
+        $payments = $this->createMock(Payments::class);
+        $payments->method('getPaymentByProviderId')->willReturn($payment);
+        $payments->expects($this->once())->method('addHistoryToPayment');
+        $payments->expects($this->never())->method('savePayment');
+        $event = Event::constructFrom(['type' => Event::PAYMENT_INTENT_CANCELED, 'data' => ['object' => ['id' => 'pi_123', 'status' => 'canceled']]]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+
+        $this->assertSame($completed, $payment->getStatus());
+        $this->assertSame(['status' => 'succeeded'], $payment->getResponseData());
+    }
+    public function testRetryableFailureDoesNotMarkPaymentFailed(): void
+    {
+        $pending = new PaymentStatus();
+        $pending->setId(Payments::STATUS_PENDING);
+        $payment = new Payment();
+        $payment->setStatus($pending);
+        $payments = $this->createMock(Payments::class);
+        $failed = new PaymentStatus();
+        $failed->setId(Payments::STATUS_FAILED);
+        $payments->method('getPaymentStatusById')->willReturn($failed);
+        $payments->method('getPaymentByProviderId')->willReturn($payment);
+        $payments->expects($this->once())->method('addHistoryToPayment');
+        $payments->expects($this->never())->method('savePayment');
+        $event = Event::constructFrom([
+            'type' => Event::PAYMENT_INTENT_PAYMENT_FAILED,
+            'data' => ['object' => ['id' => 'pi_123', 'status' => 'requires_payment_method']],
+        ]);
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+        $this->assertSame($pending, $payment->getStatus());
+    }
+
+    public function testLateFailureDoesNotOverwriteCompletedPayment(): void
+    {
+        $completed = new PaymentStatus();
+        $completed->setId(Payments::STATUS_COMPLETED);
+        $payment = new Payment();
+        $payment->setStatus($completed);
+        $failed = new PaymentStatus();
+        $failed->setId(Payments::STATUS_FAILED);
+        $payments = $this->createMock(Payments::class);
+        $payments->method('getPaymentStatusById')->willReturn($failed);
+        $payments->method('getPaymentByProviderId')->willReturn($payment);
+        $payments->expects($this->never())->method('savePayment');
+        $event = Event::constructFrom([
+            'type' => Event::PAYMENT_INTENT_PAYMENT_FAILED,
+            'data' => ['object' => ['id' => 'pi_123', 'status' => 'requires_payment_method']],
+        ]);
+
+        (new StripeWebhookProcessor($payments, $event, $this->createStub(Customers::class)))->process();
+
+        $this->assertSame($completed, $payment->getStatus());
+    }
     public function testRefundUpdatedSavesCompletedRefund(): void
     {
         $refund = new Payment();

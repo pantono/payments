@@ -33,7 +33,7 @@ abstract class AbstractProvider
 
     abstract public function updatePaymentDetails(Payment $payment): void;
 
-    public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description): Payment
+    public function chargeMandate(PaymentMandate $mandate, int $amountInPence, string $description, ?string $idempotencyKey = null): Payment
     {
         throw new GatewayDoesNotSupportMandates('Gateway ' . $this->getGateway()->getProvider()->getName() . ' does not support mandates');
     }
